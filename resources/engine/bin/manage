@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# bin/manage — day-to-day app management
+# The ONLY script the AI calls for status/logs/restart/stop/start/disable/enable/delete/rollback.
+#
+# Usage: manage <app> <server> <subcommand> [options]
+#
+# Subcommands:
+#   status                         — emit JSON with service state, git log, disk usage
+#   logs [--lines N] [--errors]    — emit JSON with recent journal + access log lines
+#   restart                        — restart service, run health check (backend/frontend/static)
+#   stop                           — stop the service (backend only)
+#   start                          — start the service (backend only)
+#   disable                        — prevent auto-start on boot (backend only)
+#   enable                         — re-enable auto-start on boot (backend only)
+#   delete --confirm <app>         — remove all app resources (requires explicit --confirm)
+#   rollback <commit> --confirm <app> [--apply]  — roll back to a specific commit
+#     (omit --apply to see --plan preview of the target commit; add --apply to execute)
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="${SKILL_DIR}/lib"
+SCRIPTS_DIR="${SKILL_DIR}/scripts"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: manage <app> <server> <subcommand> [options]
+
+Subcommands:
+  status
+  logs [--lines N] [--errors-only]
+  restart
+  stop | start | disable | enable
+  delete --confirm <app>
+  rollback [<commit>] [--apply] [--confirm <app>]
+    (omit --apply to list last 10 commits and preview; add to execute)
+
+Examples:
+  manage myapp prod-vps status
+  manage myapp prod-vps logs --lines 100
+  manage myapp prod-vps restart
+  manage myapp prod-vps delete --confirm myapp
+  manage myapp prod-vps rollback                    # list commits
+  manage myapp prod-vps rollback abc1234 --apply --confirm myapp
+EOF
+  exit 1
+}
+
+die()  { echo "manage: error: $*" >&2; exit 1; }
+log()  { echo "==> $*" >&2; }
+
+[[ $# -ge 3 ]] || usage
+APP="$1"; SERVER="$2"; SUBCMD="$3"; shift 3
+
+CFG_DEP="${PWD}/deployments.json"
+CFG_SRV="${PWD}/servers.json"
+[[ -f "$CFG_DEP" ]] || die "deployments.json not found"
+[[ -f "$CFG_SRV" ]] || die "servers.json not found"
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+jq -e --arg a "$APP" 'has($a)'    "$CFG_DEP" >/dev/null 2>&1 || die "App '${APP}' not found in deployments.json"
+jq -e --arg s "$SERVER" 'has($s)' "$CFG_SRV" >/dev/null 2>&1 || die "Server '${SERVER}' not found in servers.json"
+
+APP_TYPE=$(jq -r --arg a "$APP" '.[$a].type // "backend"' "$CFG_DEP")
+LOG_DIR=$(jq -r --arg a "$APP" '.[$a].log_dir // ("/var/log/" + $a)' "$CFG_DEP")
+
+# Path-safety guards: prevent a config typo from letting rm -rf escape app dirs
+[[ "$APP" =~ ^[A-Za-z0-9._-]+$ ]] \
+  || die "Unsafe app name '${APP}' — must match [A-Za-z0-9._-]+"
+case "$LOG_DIR" in
+  /var/log/?*) ;;
+  *) die "log_dir must be under /var/log: '${LOG_DIR}'" ;;
+esac
+
+read -r HOST PORT VPS_USER AUTH KEY_PW < <(
+  jq -r --arg s "$SERVER" '
+    .[$s] |
+    [ .host, ((.port // 22) | tostring), .user, (.auth // "key"), (.key_path // .password // "") ]
+    | @tsv
+  ' "$CFG_SRV"
+)
+
+CONN=("$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW")
+
+# Password auth: supply the sudo password to remote scripts' internal sudo calls.
+SUDO_ENV=""
+if [[ "$AUTH" == "password" ]]; then
+  SUDO_ENV="INITPILOT_SUDO_PW='${KEY_PW}' "
+fi
+
+ssh_exec()      { "${LIB}/ssh.sh" exec      "${CONN[@]}" "$@"; }
+ssh_sudo_exec() { "${LIB}/ssh.sh" sudo-exec "${CONN[@]}" "$@"; }
+ssh_upload()    { "${LIB}/ssh.sh" upload    "${CONN[@]}" "$@"; }
+
+"${LIB}/ssh.sh" open "${CONN[@]}"
+trap '"${LIB}/ssh.sh" close "${CONN[@]}" 2>/dev/null || true' EXIT
+
+log "Connected to ${VPS_USER}@${HOST}:${PORT}"
+
+# Sudo preflight for mutating operations — fail fast if sudo is broken
+case "$SUBCMD" in
+  restart|stop|start|disable|enable|delete|rollback)
+    if ! PROBE=$(ssh_sudo_exec "true" 2>&1); then
+      echo "$PROBE" >&2
+      die "sudo is not functional on ${HOST} (see error above). Repair the server and retry."
+    fi
+    ;;
+esac
+
+# Concurrency lock: only one mutating op at a time (shared Caddyfile/systemd state).
+# Always-mutating subcommands lock here; rollback locks itself after its --plan
+# early-exit (read-only plan/preview stays lock-free). status/logs are exempt.
+case "$SUBCMD" in
+  restart|stop|start|disable|enable|delete)
+    source "${LIB}/lock.sh"
+    initpilot_acquire_lock
+    ;;
+esac
+
+# ==============================================================
+case "$SUBCMD" in
+# ==============================================================
+
+status)
+  log "Fetching status for ${APP}..."
+  SVC_STATE=""
+  SVC_ACTIVE=""
+  if [[ "$APP_TYPE" == "backend" ]]; then
+    SVC_STATE=$(ssh_sudo_exec "systemctl status ${APP} --no-pager -l 2>&1 || true")
+    SVC_ACTIVE=$(ssh_exec "systemctl is-active ${APP} 2>/dev/null || echo inactive")
+  fi
+  GIT_LOG=$(ssh_exec "git -C /var/www/${APP} log --oneline -5 2>/dev/null || echo '(no git repo)'")
+  DISK=$(ssh_exec "df -h /var/www/${APP} 2>/dev/null | tail -1 || echo '(unknown)'")
+  STATE_FILE=$(ssh_exec "cat /opt/initpilot/.state/${APP}.json 2>/dev/null || echo '{}'" || echo '{}')
+
+  jq -n \
+    --arg app "$APP" \
+    --arg server "$SERVER" \
+    --arg type "$APP_TYPE" \
+    --arg svc_active "$SVC_ACTIVE" \
+    --arg svc_status "$SVC_STATE" \
+    --arg git_log "$GIT_LOG" \
+    --arg disk "$DISK" \
+    --argjson state "$STATE_FILE" \
+    '{app:$app,server:$server,type:$type,service_active:$svc_active,
+      service_status:$svc_status,git_log:$git_log,disk:$disk,state:$state}'
+  ;;
+
+logs)
+  LINES=50
+  ERRORS_ONLY=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --lines) LINES="$2"; shift ;;
+      --errors-only) ERRORS_ONLY=true ;;
+      *) die "Unknown option: $1" ;;
+    esac
+    shift
+  done
+
+  JOURNAL_OUT=""
+  ACCESS_OUT=""
+  if [[ "$APP_TYPE" == "backend" ]]; then
+    if $ERRORS_ONLY; then
+      JOURNAL_OUT=$(ssh_sudo_exec \
+        "journalctl -u ${APP} --no-pager -n ${LINES} 2>/dev/null | grep -iE 'error|warn' || echo '(no errors)'" \
+        || echo '(no journal)')
+    else
+      JOURNAL_OUT=$(ssh_sudo_exec \
+        "journalctl -u ${APP} --no-pager -n ${LINES} 2>/dev/null || echo '(no journal)'" \
+        || echo '(no journal)')
+    fi
+  fi
+  ACCESS_OUT=$(ssh_sudo_exec \
+    "tail -${LINES} ${LOG_DIR}/*.log 2>/dev/null || echo '(no log files yet)'" \
+    || echo '(no log files)')
+
+  jq -n \
+    --arg app "$APP" \
+    --arg type "$APP_TYPE" \
+    --argjson lines "$LINES" \
+    --arg journal "$JOURNAL_OUT" \
+    --arg access "$ACCESS_OUT" \
+    '{app:$app,type:$type,lines:$lines,journal:$journal,access_log:$access}'
+  ;;
+
+restart)
+  if [[ "$APP_TYPE" == "backend" ]]; then
+    log "Restarting service ${APP}..."
+    "${LIB}/systemd.sh" restart "$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW" "$APP"
+  else
+    log "Reloading Caddy (${APP_TYPE} app has no service)..."
+    "${LIB}/caddy.sh" reload "$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW"
+  fi
+  log "Running health check..."
+  HEALTH_OUT=$(ssh_exec "${SUDO_ENV}/opt/initpilot/scripts/health-check.sh ${APP}" 2>&1) || true
+  echo "$HEALTH_OUT" >&2
+  RESULT_LINE=$(grep '^RESULT' <<<"$HEALTH_OUT" || true)
+  jq -n --arg app "$APP" --arg result "$RESULT_LINE" '{app:$app,restarted:true,health:$result}'
+  ;;
+
+stop)
+  [[ "$APP_TYPE" == "backend" ]] \
+    || { echo '{"warning":"stop applies to backend apps only. For static/frontend, remove the Caddy block via delete."}'; exit 0; }
+  log "Stopping ${APP}..."
+  "${LIB}/systemd.sh" stop "$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW" "$APP"
+  echo '{"stopped":true}'
+  ;;
+
+start)
+  [[ "$APP_TYPE" == "backend" ]] \
+    || { echo '{"warning":"start applies to backend apps only."}'; exit 0; }
+  log "Starting ${APP}..."
+  "${LIB}/systemd.sh" start "$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW" "$APP"
+  log "Running health check..."
+  HEALTH_OUT=$(ssh_exec "${SUDO_ENV}/opt/initpilot/scripts/health-check.sh ${APP}" 2>&1) || true
+  RESULT_LINE=$(grep '^RESULT' <<<"$HEALTH_OUT" || true)
+  jq -n --arg app "$APP" --arg result "$RESULT_LINE" '{app:$app,started:true,health:$result}'
+  ;;
+
+disable)
+  [[ "$APP_TYPE" == "backend" ]] \
+    || { echo '{"warning":"disable applies to backend apps only."}'; exit 0; }
+  log "Disabling ${APP} (stop + disable)..."
+  "${LIB}/systemd.sh" stop    "$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW" "$APP" 2>/dev/null || true
+  "${LIB}/systemd.sh" disable "$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW" "$APP"
+  echo '{"disabled":true,"note":"Service stopped and will not auto-start on boot."}'
+  ;;
+
+enable)
+  [[ "$APP_TYPE" == "backend" ]] \
+    || { echo '{"warning":"enable applies to backend apps only."}'; exit 0; }
+  log "Enabling ${APP}..."
+  "${LIB}/systemd.sh" enable "$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW" "$APP"
+  echo '{"enabled":true,"note":"Service will auto-start on boot. Use start to start it now."}'
+  ;;
+
+delete)
+  CONFIRM_APP=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --confirm) CONFIRM_APP="$2"; shift ;;
+      *) die "Unknown option: $1" ;;
+    esac
+    shift
+  done
+  [[ "$CONFIRM_APP" == "$APP" ]] \
+    || die "delete requires --confirm ${APP} to confirm. This is a destructive operation."
+
+  log "Deleting ${APP} from ${SERVER}..."
+
+  # Remove Caddy block and reload
+  log "Removing Caddy block..."
+  "${LIB}/caddy.sh" remove-block "$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW" "$APP"
+
+  # Remove systemd service (backend only)
+  if [[ "$APP_TYPE" == "backend" ]]; then
+    log "Removing systemd service..."
+    "${LIB}/systemd.sh" remove "$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW" "$APP"
+  fi
+
+  # Remove web root, config, logs, state
+  log "Removing files..."
+  ssh_sudo_exec "rm -rf /var/www/${APP}"
+  ssh_sudo_exec "rm -rf /opt/initpilot/apps/${APP}"
+  ssh_sudo_exec "rm -rf ${LOG_DIR}"
+  ssh_sudo_exec "rm -f /opt/initpilot/.state/${APP}.json"
+
+  # Validate Caddy is still valid
+  "${LIB}/caddy.sh" validate "$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW"
+
+  jq -n --arg app "$APP" --arg server "$SERVER" \
+    '{app:$app,server:$server,deleted:true,removed:["caddy_block","systemd_service","web_root","config","logs","state_file"]}'
+  ;;
+
+rollback)
+  TARGET_COMMIT="${1:-}"
+  CONFIRM_APP=""
+  APPLY=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --apply)   APPLY=true ;;
+      --confirm) CONFIRM_APP="$2"; shift ;;
+      -*) die "Unknown option: $1" ;;
+      *)  [[ -z "$TARGET_COMMIT" ]] && TARGET_COMMIT="$1" || die "Unexpected argument: $1" ;;
+    esac
+    shift
+  done
+
+  if [[ -z "$TARGET_COMMIT" ]] || ! $APPLY; then
+    # Plan mode — show recent commits
+    log "Fetching recent git history for ${APP}..."
+    GIT_LOG=$(ssh_exec "git -C /var/www/${APP} log --oneline -10 2>/dev/null || echo '(no git repo)'")
+    jq -n \
+      --arg app "$APP" \
+      --arg log "$GIT_LOG" \
+      --arg instructions "Pass a commit hash and --apply --confirm ${APP} to execute the rollback." \
+      '{app:$app,recent_commits:$log,next_step:$instructions}'
+    exit 0
+  fi
+
+  [[ "$CONFIRM_APP" == "$APP" ]] \
+    || die "rollback --apply requires --confirm ${APP}. Review the commit list first."
+
+  # Concurrency lock: this is the mutating path (the --plan preview above is exempt).
+  source "${LIB}/lock.sh"
+  initpilot_acquire_lock
+
+  log "Rolling back ${APP} to ${TARGET_COMMIT}..."
+  ssh_exec "git -C /var/www/${APP} reset --hard ${TARGET_COMMIT}"
+  ACTUAL_COMMIT=$(ssh_exec "git -C /var/www/${APP} rev-parse --short HEAD")
+  log "Repo at: ${ACTUAL_COMMIT}"
+
+  log "Re-running deploy.sh..."
+  DEPLOY_OUT=$(ssh_exec "${SUDO_ENV}/opt/initpilot/scripts/deploy.sh ${APP} --force" 2>&1)
+  echo "$DEPLOY_OUT" >&2
+  DEPLOY_RESULT=$(grep '^DEPLOY_RESULT' <<<"$DEPLOY_OUT" || true)
+  [[ "$DEPLOY_RESULT" == "DEPLOY_RESULT success" ]] || die "deploy.sh failed during rollback"
+
+  log "Running health check..."
+  HEALTH_OUT=$(ssh_exec "${SUDO_ENV}/opt/initpilot/scripts/health-check.sh ${APP}" 2>&1) || true
+  RESULT_LINE=$(grep '^RESULT' <<<"$HEALTH_OUT" || true)
+
+  jq -n \
+    --arg app "$APP" \
+    --arg commit "$ACTUAL_COMMIT" \
+    --arg health "$RESULT_LINE" \
+    --arg warning "Repo is pinned to ${TARGET_COMMIT}. Next deploy will move forward to origin/branch." \
+    '{app:$app,rolled_back_to:$commit,health:$health,warning:$warning}'
+  ;;
+
+*)
+  usage
+  ;;
+esac

@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# bin/health — run health check for a deployed app
+# Read-only. Opens one SSH connection, runs health-check.sh, emits JSON.
+#
+# Usage: health <app> [<server>]
+#   <app>     Key in deployments.json
+#   <server>  Optional: key in servers.json (resolved from .state if omitted)
+#
+# Stdout: JSON with pass/warn/fail counts + full script output.
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="${SKILL_DIR}/lib"
+SCRIPTS_DIR="${SKILL_DIR}/scripts"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: health <app> [<server>]
+
+  <app>     Key in deployments.json
+  <server>  Optional key in servers.json (looked up from state file if omitted)
+
+Examples:
+  health myapp
+  health myapp prod-vps
+EOF
+  exit 1
+}
+
+die()  { echo "health: error: $*" >&2; exit 1; }
+log()  { echo "==> $*" >&2; }
+
+[[ $# -ge 1 ]] || usage
+APP="$1"
+SERVER="${2:-}"
+
+CFG_DEP="${PWD}/deployments.json"
+CFG_SRV="${PWD}/servers.json"
+[[ -f "$CFG_DEP" ]] || die "deployments.json not found in current directory"
+[[ -f "$CFG_SRV" ]] || die "servers.json not found in current directory"
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+jq -e --arg a "$APP" 'has($a)' "$CFG_DEP" >/dev/null 2>&1 \
+  || die "App '${APP}' not found in deployments.json"
+
+# Resolve server from state file if not provided
+if [[ -z "$SERVER" ]]; then
+  die "Please specify the server: health ${APP} <server>"
+fi
+
+# Load server connection
+read -r HOST PORT VPS_USER AUTH KEY_PW < <(
+  jq -r --arg s "$SERVER" '
+    if has($s) then
+      .[$s] |
+      [ .host, ((.port // 22) | tostring), .user, (.auth // "key"), (.key_path // .password // "") ]
+      | @tsv
+    else error("Server not found: " + $s)
+    end
+  ' "$CFG_SRV"
+) || die "Server '${SERVER}' not found in servers.json"
+
+CONN=("$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW")
+
+# Password auth: supply the sudo password to health-check.sh's internal sudo calls.
+SUDO_ENV=""
+if [[ "$AUTH" == "password" ]]; then
+  SUDO_ENV="INITPILOT_SUDO_PW='${KEY_PW}' "
+fi
+
+ssh_open()   { "${LIB}/ssh.sh" open   "${CONN[@]}"; }
+ssh_close()  { "${LIB}/ssh.sh" close  "${CONN[@]}"; }
+ssh_exec()   { "${LIB}/ssh.sh" exec   "${CONN[@]}" "$@"; }
+ssh_upload() { "${LIB}/ssh.sh" upload "${CONN[@]}" "$@"; }
+ssh_sudo_exec() { "${LIB}/ssh.sh" sudo-exec "${CONN[@]}" "$@"; }
+
+ssh_open
+trap 'ssh_close 2>/dev/null || true' EXIT
+
+log "Connected to ${VPS_USER}@${HOST}:${PORT}"
+
+# Ensure health-check.sh is on the VPS (upload if missing)
+PRESENT=$(ssh_exec "test -f /opt/initpilot/scripts/health-check.sh && echo yes || echo no")
+if [[ "$PRESENT" == "no" ]]; then
+  log "health-check.sh missing — uploading..."
+  ssh_sudo_exec "mkdir -p /opt/initpilot/scripts"
+  ssh_upload "${SCRIPTS_DIR}/health-check.sh" "/opt/initpilot/scripts/health-check.sh"
+  ssh_sudo_exec "chmod 755 /opt/initpilot/scripts/health-check.sh"
+fi
+
+# Run health check
+log "Running health check for ${APP}..."
+HEALTH_OUT=$(ssh_exec "${SUDO_ENV}/opt/initpilot/scripts/health-check.sh ${APP}" 2>&1) || true
+echo "$HEALTH_OUT" >&2
+
+# Parse RESULT line
+RESULT_LINE=$(grep '^RESULT' <<<"$HEALTH_OUT" || true)
+PASS=$(echo "$RESULT_LINE" | grep -o 'pass=[0-9]*' | cut -d= -f2 || echo 0)
+WARN=$(echo "$RESULT_LINE" | grep -o 'warn=[0-9]*' | cut -d= -f2 || echo 0)
+FAIL=$(echo "$RESULT_LINE" | grep -o 'fail=[0-9]*' | cut -d= -f2 || echo 0)
+
+if [[ -z "$RESULT_LINE" ]]; then
+  STATUS="UNKNOWN"
+elif [[ "$FAIL" -gt 0 ]]; then
+  STATUS="UNHEALTHY"
+elif [[ "$WARN" -gt 0 ]]; then
+  STATUS="HEALTHY_WITH_WARNINGS"
+else
+  STATUS="HEALTHY"
+fi
+
+# Emit JSON result to stdout (web app and AI both read this)
+jq -n \
+  --arg app "$APP" \
+  --arg server "$SERVER" \
+  --arg host "$HOST" \
+  --arg status "$STATUS" \
+  --argjson pass "$PASS" \
+  --argjson warn "$WARN" \
+  --argjson fail "$FAIL" \
+  --arg result_line "$RESULT_LINE" \
+  --arg full_output "$HEALTH_OUT" \
+  '{
+    app: $app,
+    server: $server,
+    host: $host,
+    status: $status,
+    pass: $pass,
+    warn: $warn,
+    fail: $fail,
+    result_line: $result_line,
+    full_output: $full_output
+  }'

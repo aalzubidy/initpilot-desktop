@@ -1,0 +1,16 @@
+{
+  "demo-site": {
+    "type": "static",
+    "repo": "owner/demo",
+    "branch": "main",
+    "domain": "demo.example.com",
+    "log_dir": "/var/log/demo-site"
+  },
+  "ip-site": {
+    "type": "static",
+    "repo": "owner/demo",
+    "branch": "main",
+    "domain": "203.0.113.10:8081",
+    "log_dir": "/var/log/ip-site"
+  }
+}

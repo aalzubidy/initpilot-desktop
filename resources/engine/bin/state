@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# bin/state — read deployment state files from a server
+# Read-only. Dumps /opt/initpilot/.state/*.json as a JSON object keyed by app name.
+#
+# Usage: state <server> [<app>]
+#   <server>  Key in servers.json
+#   <app>     Optional: specific app name (omit to get all)
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="${SKILL_DIR}/lib"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: state <server> [<app>]
+
+  <server>  Key in servers.json
+  <app>     Optional: read state for a specific app only
+
+Examples:
+  state prod-vps
+  state prod-vps myapp
+EOF
+  exit 1
+}
+
+die()  { echo "state: error: $*" >&2; exit 1; }
+log()  { echo "==> $*" >&2; }
+
+[[ $# -ge 1 ]] || usage
+SERVER="$1"
+APP="${2:-}"
+
+CFG_SRV="${PWD}/servers.json"
+[[ -f "$CFG_SRV" ]] || die "servers.json not found in current directory"
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+jq -e --arg s "$SERVER" 'has($s)' "$CFG_SRV" >/dev/null 2>&1 \
+  || die "Server '${SERVER}' not found in servers.json"
+
+read -r HOST PORT VPS_USER AUTH KEY_PW < <(
+  jq -r --arg s "$SERVER" '
+    .[$s] |
+    [ .host, ((.port // 22) | tostring), .user, (.auth // "key"), (.key_path // .password // "") ]
+    | @tsv
+  ' "$CFG_SRV"
+)
+
+CONN=("$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW")
+ssh_exec()      { "${LIB}/ssh.sh" exec      "${CONN[@]}" "$@"; }
+ssh_sudo_exec() { "${LIB}/ssh.sh" sudo-exec "${CONN[@]}" "$@"; }
+
+"${LIB}/ssh.sh" open "${CONN[@]}"
+trap '"${LIB}/ssh.sh" close "${CONN[@]}" 2>/dev/null || true' EXIT
+
+log "Reading state files from ${HOST}..." >&2
+
+if [[ -n "$APP" ]]; then
+  # Single app
+  CONTENT=$(ssh_exec "cat /opt/initpilot/.state/${APP}.json 2>/dev/null || echo '{}'" || echo '{}')
+  echo "$CONTENT" | jq --arg app "$APP" '{($app): .}'
+else
+  # All apps — list state files and cat each
+  FILES=$(ssh_exec "ls /opt/initpilot/.state/*.json 2>/dev/null || true") || FILES=""
+  RESULT="{}"
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    APP_NAME=$(basename "$f" .json)
+    CONTENT=$(ssh_exec "cat ${f} 2>/dev/null || echo '{}'" || echo '{}')
+    RESULT=$(echo "$RESULT" | jq --arg a "$APP_NAME" --argjson v "$CONTENT" '. + {($a): $v}')
+  done <<<"$FILES"
+  echo "$RESULT" | jq '.'
+fi

@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# bin/dns — show the DNS record an app's domain needs to point at its server
+# Read-only. NO SSH, NO sudo, NO lock — pure local parsing of deployments.json +
+# servers.json. Emits JSON on stdout; progress/errors on stderr.
+#
+# Usage: dns <app> <server>
+#   <app>     Key in deployments.json (provides the domain)
+#   <server>  Key in servers.json (provides the target host/IP)
+#
+# A real hostname domain (api.example.com) needs an A/AAAA record pointing at the
+# server's host. A bare IP or IP:port domain is served over plain HTTP for testing
+# and needs no DNS record. This is the standalone form of the hint bin/deploy prints.
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="${SKILL_DIR}/lib"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: dns <app> <server>
+
+  <app>     Key in deployments.json (provides the domain)
+  <server>  Key in servers.json (provides the target host/IP)
+
+Examples:
+  dns myapp-backend prod-vps
+  dns company-static-site prod-vps
+EOF
+  exit 1
+}
+
+die() { echo "dns: error: $*" >&2; exit 1; }
+log() { echo "==> $*" >&2; }
+
+[[ $# -ge 2 && "$1" != "--help" && "$1" != "-h" ]] || usage
+APP="$1"
+SERVER="$2"
+
+CFG_DEP="${PWD}/deployments.json"
+CFG_SRV="${PWD}/servers.json"
+[[ -f "$CFG_DEP" ]] || die "deployments.json not found in current directory (${PWD})"
+[[ -f "$CFG_SRV" ]] || die "servers.json not found in current directory (${PWD})"
+command -v jq >/dev/null 2>&1 || die "jq is required but not installed"
+
+# --- Validate app + server exist ---
+jq -e --arg a "$APP" 'has($a)' "$CFG_DEP" >/dev/null 2>&1 \
+  || die "App '${APP}' not found in deployments.json"
+jq -e --arg s "$SERVER" 'has($s)' "$CFG_SRV" >/dev/null 2>&1 \
+  || die "Server '${SERVER}' not found in servers.json"
+
+DOMAIN=$(jq -r --arg a "$APP" '.[$a].domain // ""' "$CFG_DEP")
+HOST=$(jq -r --arg s "$SERVER" '.[$s].host // ""' "$CFG_SRV")
+[[ -n "$DOMAIN" ]] || die "App '${APP}' has no 'domain' field in deployments.json"
+[[ -n "$HOST"   ]] || die "Server '${SERVER}' has no 'host' field in servers.json"
+
+log "Resolving DNS for ${APP} (${DOMAIN}) -> ${SERVER} (${HOST})"
+
+# --- Split off any path and :port, exactly as lib/gen.sh does ---
+host_port="${DOMAIN%%/*}"      # strip /path if present
+host_only="${host_port%%:*}"   # strip :port if present
+
+# --- Bare IP / IP:port domain → no DNS record needed ---
+if [[ "$host_only" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  jq -n \
+    --arg app "$APP" \
+    --arg server "$SERVER" \
+    --arg domain "$DOMAIN" \
+    --arg reason "Domain is a bare IP (or IP:port) — served over plain HTTP for testing, so no DNS record is needed. Set 'domain' to a real hostname for production HTTPS." \
+    '{app:$app, server:$server, domain:$domain, dns_required:false, reason:$reason}'
+  exit 0
+fi
+
+# --- Real hostname → build the record ---
+# Record type: AAAA if the server host is an IPv6 literal, else A.
+if [[ "$HOST" == *:* ]]; then
+  RECORD_TYPE="AAAA"
+else
+  RECORD_TYPE="A"
+fi
+
+# --- Apex vs subdomain, and what to put in the record's Host/Name field ---
+# Best-effort: the registrable apex is taken as the last two labels. Multi-part TLDs
+# (e.g. example.co.uk) are NOT covered by this heuristic — adjust the label by hand there.
+LABEL_COUNT=$(awk -F. '{print NF}' <<<"$host_only")
+if [[ "$LABEL_COUNT" -le 2 ]]; then
+  KIND="apex"
+  APEX="$host_only"
+  SUB_LABEL=""
+  HOST_FIELD="@"
+else
+  KIND="subdomain"
+  APEX=$(awk -F. '{print $(NF-1)"."$NF}' <<<"$host_only")
+  # everything except the final two labels; $1=$1 rebuilds the record with OFS between them
+  SUB_LABEL=$(awk -F. '{NF-=2; OFS="."; $1=$1; print}' <<<"$host_only")
+  HOST_FIELD="$SUB_LABEL"
+fi
+
+HOST_HELP="In the record's Host/Name field, enter '${HOST_FIELD}'. Provider conventions vary: for the apex/root some want '@', some want it left blank or the full domain '${APEX}'; for a subdomain enter just the label '${SUB_LABEL:-<label>}' (some providers instead want the full hostname '${host_only}'). Use '*' (a wildcard) only if you want one record to cover EVERY subdomain of '${APEX}'."
+
+WILDCARD_NOTE="Optional: a single wildcard DNS record (Host '*', i.e. '*.${APEX}') pointing at ${HOST} covers every subdomain at once. Not required — Caddy auto-issues a certificate per hostname (HTTP-01) for each subdomain you actually deploy. (A wildcard *certificate* would need the DNS-01 challenge, which InitPilot does not configure.)"
+
+SUBDOMAIN_ROUTING="Supported. Caddy routes by hostname: each app's 'domain' becomes its own site block with its own automatic HTTPS. To run app1.${APEX} -> app1 and app2.${APEX} -> app2, add one deployments.json entry per app (each with its subdomain in 'domain') and deploy each; then create one A record per subdomain pointing at ${HOST}, or use the single wildcard above. Ref: https://caddyserver.com/docs/quick-starts/caddyfile"
+
+# If the server host is not an IP literal, the record value should be its resolved IP.
+NOTE="Create this record at your DNS provider. Once it resolves, Caddy automatically issues HTTPS and serves the app at https://${host_only}."
+if [[ "$RECORD_TYPE" == "A" && ! "$HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  NOTE="Server '${SERVER}' host is '${HOST}', which is not an IP literal — point the record at that host's resolved IP address. ${NOTE}"
+fi
+
+jq -n \
+  --arg app "$APP" \
+  --arg server "$SERVER" \
+  --arg domain "$host_only" \
+  --arg type "$RECORD_TYPE" \
+  --arg name "$host_only" \
+  --arg host "$HOST_FIELD" \
+  --arg value "$HOST" \
+  --arg kind "$KIND" \
+  --arg apex "$APEX" \
+  --arg sub "$SUB_LABEL" \
+  --arg host_help "$HOST_HELP" \
+  --arg wildcard_name "*.${APEX}" \
+  --arg wildcard_note "$WILDCARD_NOTE" \
+  --arg subrouting "$SUBDOMAIN_ROUTING" \
+  --arg note "$NOTE" \
+  '{app:$app, server:$server, domain:$domain, dns_required:true,
+    kind:$kind, apex:$apex, subdomain_label:$sub,
+    record:{type:$type, name:$name, host:$host, value:$value, ttl:300},
+    host_field_help:$host_help,
+    wildcard:{host:"*", name:$wildcard_name, note:$wildcard_note},
+    subdomain_routing:$subrouting,
+    note:$note}'

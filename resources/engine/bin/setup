@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# bin/setup — provision a server (install Caddy, firewall, InitPilot dirs)
+# The ONLY script the AI calls for server setup.
+#
+# Usage: setup <server> [--plan]
+#   <server>  Key in servers.json (current directory)
+#   --plan    Show current state on the server without making changes
+#
+# Output: human-readable to stdout; PROVISION_RESULT line at end of --apply run.
+# Errors: to stderr.
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="${SKILL_DIR}/lib"
+SCRIPTS_DIR="${SKILL_DIR}/scripts"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: setup <server> [--plan]
+
+  <server>   Key in servers.json
+  --plan     Report current state without installing anything
+
+Examples:
+  setup prod-vps
+  setup prod-vps --plan
+EOF
+  exit 1
+}
+
+die()  { echo "setup: error: $*" >&2; exit 1; }
+log()  { echo "==> $*" >&2; }
+
+[[ $# -ge 1 && "$1" != "--help" && "$1" != "-h" ]] || usage
+SERVER="$1"; shift
+
+MODE="apply"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --plan) MODE="plan" ;;
+    *)      die "Unknown argument: $1" ;;
+  esac
+  shift
+done
+
+# --- Concurrency lock (mutating apply only; --plan stays lock-free) ---
+if [[ "$MODE" == "apply" ]]; then
+  source "${LIB}/lock.sh"
+  initpilot_acquire_lock
+fi
+
+# --- Load config ---
+CFG_SERVERS="${PWD}/servers.json"
+[[ -f "$CFG_SERVERS" ]] || die "servers.json not found in current directory (${PWD})"
+command -v jq >/dev/null 2>&1 || die "jq is required but not installed"
+
+# Load all server fields in one jq call
+read -r HOST PORT USER AUTH KEY_PW < <(
+  jq -r --arg s "$SERVER" '
+    if has($s) then
+      .[$s] |
+      [ .host,
+        ((.port // 22) | tostring),
+        .user,
+        (.auth // "key"),
+        (.key_path // .password // "")
+      ] | @tsv
+    else error("Server not found: " + $s)
+    end
+  ' "$CFG_SERVERS"
+) || die "Server '${SERVER}' not found in servers.json or field missing"
+
+[[ -n "$HOST" ]] || die "Server '${SERVER}' is missing 'host' field in servers.json"
+[[ -n "$USER" ]] || die "Server '${SERVER}' is missing 'user' field in servers.json"
+
+CONN=("$HOST" "$PORT" "$USER" "$AUTH" "$KEY_PW")
+
+# --- SSH helpers ---
+ssh_open()      { "${LIB}/ssh.sh" open      "${CONN[@]}"; }
+ssh_close()     { "${LIB}/ssh.sh" close     "${CONN[@]}"; }
+ssh_exec()      { "${LIB}/ssh.sh" exec      "${CONN[@]}" "$@"; }
+ssh_sudo_exec() { "${LIB}/ssh.sh" sudo-exec "${CONN[@]}" "$@"; }
+ssh_upload()    { "${LIB}/ssh.sh" upload    "${CONN[@]}" "$@"; }
+
+# --- Open one SSH connection; close on exit ---
+ssh_open
+trap 'ssh_close 2>/dev/null || true' EXIT
+
+log "Connected to ${USER}@${HOST}:${PORT}"
+
+# Sudo preflight — fail fast if sudo is broken, before any uploads or mutations
+if ! PROBE=$(ssh_sudo_exec "true" 2>&1); then
+  echo "$PROBE" >&2
+  die "sudo is not functional on ${HOST} (see error above). Repair the server and retry."
+fi
+
+# --- Upload provision.sh ---
+log "Uploading provision.sh..."
+ssh_sudo_exec "mkdir -p /opt/initpilot/scripts"
+ssh_upload "${SCRIPTS_DIR}/provision.sh" "/opt/initpilot/scripts/provision.sh"
+ssh_sudo_exec "chmod 755 /opt/initpilot/scripts/provision.sh"
+
+# --- Run provision.sh on the VPS (as root: sudo-exec pipes the password for password auth) ---
+if [[ "$MODE" == "plan" ]]; then
+  log "Running provision.sh --plan on ${HOST}..."
+  ssh_sudo_exec "/opt/initpilot/scripts/provision.sh --plan"
+else
+  log "Running provision.sh on ${HOST}..."
+  OUTPUT=$(ssh_sudo_exec "/opt/initpilot/scripts/provision.sh" 2>&1) || {
+    echo "$OUTPUT"
+    die "provision.sh failed on ${HOST}"
+  }
+  echo "$OUTPUT"
+
+  # Parse result line
+  RESULT_LINE=$(grep '^PROVISION_RESULT' <<<"$OUTPUT" || true)
+  if [[ "$RESULT_LINE" != "PROVISION_RESULT success" ]]; then
+    die "Unexpected result: ${RESULT_LINE:-no PROVISION_RESULT line in output}"
+  fi
+
+  # Report Caddy version
+  CADDY_VER=$(ssh_exec "caddy version 2>/dev/null || echo '(unknown)'") || CADDY_VER="(unknown)"
+  echo ""
+  echo "Server '${SERVER}' (${HOST}) is ready for InitPilot deployments."
+  echo "Caddy: ${CADDY_VER}"
+fi

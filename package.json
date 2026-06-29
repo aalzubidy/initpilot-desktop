@@ -1,0 +1,33 @@
+{
+  "name": "initpilot-desktop",
+  "version": "0.0.1",
+  "description": "InitPilot Desktop — deterministic orchestrator for the InitPilot VPS deployment engine",
+  "author": "InitPilot",
+  "license": "MIT",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "smoke": "node scripts/m0-smoke.mjs",
+    "smoke:m1": "node scripts/m1-smoke.mjs",
+    "smoke:m3": "node scripts/m3-smoke.mjs",
+    "smoke:history": "node scripts/history-smoke.mjs"
+  },
+  "dependencies": {
+    "@emotion/react": "^11.14.0",
+    "@emotion/styled": "^11.14.1",
+    "@mui/icons-material": "^9.1.1",
+    "@mui/material": "^9.1.2",
+    "react-hook-form": "^7.80.0",
+    "zustand": "^5.0.2"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^33.2.1",
+    "electron-vite": "^2.3.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "vite": "^5.4.11"
+  }
+}

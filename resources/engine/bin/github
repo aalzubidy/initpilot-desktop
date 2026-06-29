@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# bin/github — generate and optionally push a GitHub Actions workflow
+# The ONLY script the AI calls for CI/CD setup.
+#
+# Usage: github <app> <server> [--plan|--apply]
+#   --plan   (default) Generate workflow + deployment doc, verify token, print preview. No push.
+#   --apply  Push the files to GitHub and open a PR.
+#
+# Stdout: JSON with generated content (--plan) or PR URL (--apply).
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="${SKILL_DIR}/lib"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: github <app> <server> [--plan|--apply]
+
+  <app>     Key in deployments.json
+  <server>  Key in servers.json
+  --plan    (default) Generate files + verify token. No push.
+  --apply   Push workflow + DEPLOYMENT.md to GitHub and open a PR.
+
+The github_token must be set in deployments.json or in the GH_TOKEN env var.
+
+Examples:
+  github myapp prod-vps --plan
+  github myapp prod-vps --apply
+EOF
+  exit 1
+}
+
+die()  { echo "github: error: $*" >&2; exit 1; }
+log()  { echo "==> $*" >&2; }
+
+[[ $# -ge 2 ]] || usage
+APP="$1"; SERVER="$2"; shift 2
+MODE="plan"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --plan)  MODE="plan"  ;;
+    --apply) MODE="apply" ;;
+    *)       die "Unknown argument: $1" ;;
+  esac
+  shift
+done
+
+CFG_DEP="${PWD}/deployments.json"
+CFG_SRV="${PWD}/servers.json"
+[[ -f "$CFG_DEP" ]] || die "deployments.json not found"
+[[ -f "$CFG_SRV" ]] || die "servers.json not found"
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+jq -e --arg a "$APP" 'has($a)'    "$CFG_DEP" >/dev/null 2>&1 || die "App '${APP}' not found in deployments.json"
+jq -e --arg s "$SERVER" 'has($s)' "$CFG_SRV" >/dev/null 2>&1 || die "Server '${SERVER}' not found in servers.json"
+
+REPO=$(jq -r --arg a "$APP" '.[$a].repo // ""' "$CFG_DEP")
+BRANCH=$(jq -r --arg a "$APP" '.[$a].branch // "main"' "$CFG_DEP")
+[[ -n "$REPO" ]] || die "App '${APP}' is missing 'repo' field in deployments.json"
+
+# Resolve GitHub token: deployments.json first, then env var
+GH_TOKEN=$(jq -r --arg a "$APP" '.[$a].github_token // ""' "$CFG_DEP")
+[[ -z "$GH_TOKEN" ]] && GH_TOKEN="${GH_TOKEN:-}"
+[[ -n "$GH_TOKEN" ]] || die "No GitHub token found. Set 'github_token' in deployments.json or export GH_TOKEN."
+
+# Generate workflow YAML and DEPLOYMENT.md (locally, no tmp files — capture in vars)
+log "Generating workflow YAML..."
+WORKFLOW_YAML=$("${LIB}/gen.sh" workflow "$CFG_DEP" "$CFG_SRV" "$APP" "$SERVER")
+
+log "Generating DEPLOYMENT.md..."
+DEPLOYMENT_DOC=$("${LIB}/gen.sh" deployment-doc "$CFG_DEP" "$CFG_SRV" "$APP" "$SERVER")
+
+# Verify token
+log "Verifying GitHub token..."
+TOKEN_STATUS=$("${LIB}/github-api.sh" verify-token "$GH_TOKEN" 2>&1) || {
+  die "GitHub token verification failed: ${TOKEN_STATUS}"
+}
+echo "$TOKEN_STATUS" >&2
+
+# Check repo accessibility
+log "Checking repo accessibility: ${REPO}..."
+"${LIB}/github-api.sh" check-repo "$GH_TOKEN" "$REPO" >&2 \
+  || echo "WARNING: Repo not accessible with this token — push may fail" >&2
+
+PR_BRANCH="initpilot/${APP}"
+WORKFLOW_PATH=".github/workflows/deploy-${APP}.yml"
+
+# Required secrets
+AUTH=$(jq -r --arg s "$SERVER" '.[$s].auth // "key"' "$CFG_SRV")
+if [[ "$AUTH" == "key" ]]; then
+  SECRETS="SERVER_HOST, SERVER_USER, SERVER_PORT, SERVER_SSH_KEY"
+else
+  SECRETS="SERVER_HOST, SERVER_USER, SERVER_PORT, SERVER_PASSWORD"
+fi
+
+if [[ "$MODE" == "plan" ]]; then
+  # Output the preview as JSON — caller shows it to the user before confirming --apply
+  jq -n \
+    --arg app "$APP" \
+    --arg server "$SERVER" \
+    --arg repo "$REPO" \
+    --arg branch "$BRANCH" \
+    --arg pr_branch "$PR_BRANCH" \
+    --arg workflow_path "$WORKFLOW_PATH" \
+    --arg workflow_yaml "$WORKFLOW_YAML" \
+    --arg deployment_doc "$DEPLOYMENT_DOC" \
+    --arg secrets "$SECRETS" \
+    '{
+      plan: {
+        app: $app,
+        server: $server,
+        repo: $repo,
+        base_branch: $branch,
+        pr_branch: $pr_branch,
+        files_to_push: [
+          {local: "(generated)", remote: $workflow_path},
+          {local: "(generated)", remote: "DEPLOYMENT.md"}
+        ],
+        required_github_secrets: $secrets,
+        workflow_yaml: $workflow_yaml,
+        deployment_doc: $deployment_doc
+      }
+    }'
+  echo "" >&2
+  echo "==> --plan complete. Run with --apply to push to GitHub." >&2
+  exit 0
+fi
+
+# --apply: write generated content to tmp files (local machine only, cleaned up)
+# Concurrency lock: serialize with other mutating ops (one operation at a time).
+source "${LIB}/lock.sh"
+initpilot_acquire_lock
+
+log "Pushing files to GitHub..."
+
+WORKFLOW_TMP=$(mktemp /tmp/deploy-${APP}-XXXXXX.yml)
+DOC_TMP=$(mktemp /tmp/DEPLOYMENT-${APP}-XXXXXX.md)
+trap 'rm -f "$WORKFLOW_TMP" "$DOC_TMP"' EXIT
+
+printf '%s' "$WORKFLOW_YAML"     > "$WORKFLOW_TMP"
+printf '%s' "$DEPLOYMENT_DOC"    > "$DOC_TMP"
+
+PUSHED_BRANCH=$("${LIB}/github-api.sh" push-files \
+  "$GH_TOKEN" "$REPO" "$PR_BRANCH" "$BRANCH" \
+  "${WORKFLOW_TMP}:${WORKFLOW_PATH}" \
+  "${DOC_TMP}:DEPLOYMENT.md")
+
+echo "Files pushed to branch: ${PUSHED_BRANCH}" >&2
+
+PR_TITLE="Add InitPilot deployment workflow for ${APP}"
+PR_BODY="Auto-generated by InitPilot.\n\nAfter merging, add these GitHub Secrets:\n${SECRETS}"
+PR_URL=$("${LIB}/github-api.sh" open-pr \
+  "$GH_TOKEN" "$REPO" "$PR_BRANCH" "$BRANCH" "$PR_TITLE" "$PR_BODY")
+
+jq -n \
+  --arg app "$APP" \
+  --arg repo "$REPO" \
+  --arg pr_branch "$PR_BRANCH" \
+  --arg pr_url "$PR_URL" \
+  --arg secrets "$SECRETS" \
+  '{
+    app: $app,
+    repo: $repo,
+    pr_branch: $pr_branch,
+    pr_url: $pr_url,
+    next_step: ("Set these GitHub Secrets: " + $secrets)
+  }'

@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# bin/discover — list apps on a server by parsing the remote Caddyfile
+# Read-only. Emits JSON array of discovered apps.
+#
+# Usage: discover <server>
+#   <server>  Key in servers.json (or "all" to scan every server)
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="${SKILL_DIR}/lib"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: discover <server>
+
+  <server>  Key in servers.json, or "all" to scan every server
+
+Examples:
+  discover prod-vps
+  discover all
+EOF
+  exit 1
+}
+
+die()  { echo "discover: error: $*" >&2; exit 1; }
+log()  { echo "==> $*" >&2; }
+
+[[ $# -ge 1 ]] || usage
+SERVER="$1"
+
+CFG_DEP="${PWD}/deployments.json"
+CFG_SRV="${PWD}/servers.json"
+[[ -f "$CFG_SRV" ]] || die "servers.json not found in current directory"
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+# Collect server names to scan
+SERVERS=()
+if [[ "$SERVER" == "all" ]]; then
+  while IFS= read -r s; do SERVERS+=("$s"); done < <(jq -r 'keys[]' "$CFG_SRV")
+else
+  jq -e --arg s "$SERVER" 'has($s)' "$CFG_SRV" >/dev/null 2>&1 \
+    || die "Server '${SERVER}' not found in servers.json"
+  SERVERS=("$SERVER")
+fi
+
+ALL_RESULTS="[]"
+
+for SRV in "${SERVERS[@]}"; do
+  log "Scanning server: ${SRV}"
+
+  read -r HOST PORT VPS_USER AUTH KEY_PW < <(
+    jq -r --arg s "$SRV" '
+      .[$s] |
+      [ .host, ((.port // 22) | tostring), .user, (.auth // "key"), (.key_path // .password // "") ]
+      | @tsv
+    ' "$CFG_SRV"
+  ) || { echo "discover: skipping ${SRV} (failed to load config)" >&2; continue; }
+
+  CONN=("$HOST" "$PORT" "$VPS_USER" "$AUTH" "$KEY_PW")
+  ssh_exec()      { "${LIB}/ssh.sh" exec      "${CONN[@]}" "$@"; }
+  ssh_sudo_exec() { "${LIB}/ssh.sh" sudo-exec "${CONN[@]}" "$@"; }
+
+  "${LIB}/ssh.sh" open "${CONN[@]}"
+  trap '"${LIB}/ssh.sh" close "${CONN[@]}" 2>/dev/null || true' EXIT
+
+  # Read the Caddyfile remotely — all parsing is done locally via jq/bash (not by the AI)
+  CADDYFILE_CONTENT=$(ssh_sudo_exec "cat /etc/caddy/Caddyfile 2>/dev/null || echo ''") || CADDYFILE_CONTENT=""
+
+  # Parse InitPilot-managed app markers
+  # marker format: "# <app> - InitPilot Configuration"
+  DISCOVERED_APPS=()
+  TYPES=()
+  DOMAINS=()
+
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^#\ (.+)\ -\ InitPilot\ Configuration$ ]]; then
+      DISCOVERED_APPS+=("${BASH_REMATCH[1]}")
+      TYPES+=("")   # placeholder
+      DOMAINS+=("") # placeholder
+    fi
+  done <<<"$CADDYFILE_CONTENT"
+
+  # For each discovered app, extract type and domain from the Caddyfile block
+  SERVER_APPS="[]"
+  for i in "${!DISCOVERED_APPS[@]}"; do
+    APP="${DISCOVERED_APPS[$i]}"
+    MARKER="# ${APP} - InitPilot Configuration"
+
+    # Extract the block for this app (same awk shape as lib/caddy.sh get-block:
+    # print from the marker line through the first closing brace)
+    BLOCK=$(awk "/^# ${APP} - InitPilot Configuration/{f=1} f{print} f && /^}/{f=0}" \
+      <<<"$CADDYFILE_CONTENT" || true)
+
+    # Determine type from block content
+    APP_TYPE="unknown"
+    if echo "$BLOCK" | grep -q 'reverse_proxy'; then
+      APP_TYPE="backend"
+    elif echo "$BLOCK" | grep -q 'try_files'; then
+      APP_TYPE="frontend"
+    elif echo "$BLOCK" | grep -q 'file_server'; then
+      APP_TYPE="static"
+    fi
+
+    # Extract domain — the first non-comment, non-empty line before '{'
+    DOMAIN=$(echo "$BLOCK" | grep -v '^#' | grep '{' | head -1 | awk '{print $1}' || true)
+    DOMAIN="${DOMAIN//\{/}"
+    DOMAIN="${DOMAIN// /}"
+
+    # Check service status (backend only)
+    SVC_STATE=""
+    if [[ "$APP_TYPE" == "backend" ]]; then
+      SVC_STATE=$(ssh_exec "systemctl is-active ${APP} 2>/dev/null || echo inactive") || SVC_STATE="unknown"
+    fi
+
+    # Cross-reference with deployments.json
+    MANAGED="unmanaged"
+    if [[ -f "$CFG_DEP" ]]; then
+      if jq -e --arg a "$APP" 'has($a)' "$CFG_DEP" >/dev/null 2>&1; then
+        MANAGED="managed"
+      fi
+    fi
+
+    # Read state file if present
+    STATE_FILE=$(ssh_exec "cat /opt/initpilot/.state/${APP}.json 2>/dev/null || echo '{}'" || echo '{}')
+
+    SERVER_APPS=$(echo "$SERVER_APPS" | jq \
+      --arg app "$APP" \
+      --arg type "$APP_TYPE" \
+      --arg domain "$DOMAIN" \
+      --arg svc "$SVC_STATE" \
+      --arg managed "$MANAGED" \
+      --argjson state "$STATE_FILE" \
+      '. + [{app: $app, type: $type, domain: $domain, service_state: $svc, managed: $managed, state: $state}]')
+  done
+
+  # Find apps in deployments.json not in Caddyfile (missing/not-deployed)
+  if [[ -f "$CFG_DEP" ]]; then
+    while IFS= read -r dep_app; do
+      already_found=false
+      for da in "${DISCOVERED_APPS[@]:-}"; do
+        [[ "$da" == "$dep_app" ]] && already_found=true && break
+      done
+      if ! $already_found; then
+        SERVER_APPS=$(echo "$SERVER_APPS" | jq \
+          --arg app "$dep_app" \
+          '. + [{app: $app, type: "unknown", domain: "", service_state: "", managed: "missing", state: {}}]')
+      fi
+    done < <(jq -r 'keys[]' "$CFG_DEP")
+  fi
+
+  SERVER_RESULT=$(jq -n \
+    --arg srv "$SRV" \
+    --arg host "$HOST" \
+    --argjson apps "$SERVER_APPS" \
+    '{"server": $srv, "host": $host, "apps": $apps}')
+
+  ALL_RESULTS=$(echo "$ALL_RESULTS" | jq --argjson r "$SERVER_RESULT" '. + [$r]')
+
+  "${LIB}/ssh.sh" close "${CONN[@]}" 2>/dev/null || true
+  trap - EXIT
+done
+
+# Output final JSON
+echo "$ALL_RESULTS" | jq '.'

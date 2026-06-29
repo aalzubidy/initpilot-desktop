@@ -1,0 +1,450 @@
+#!/usr/bin/env bash
+# bin/deploy — deploy an app to a VPS server
+# The ONLY script the AI calls for first-time or re-deploy.
+#
+# Usage: deploy <app> <server> [--plan|--apply]
+#   --plan   (default) Validate config + query remote state; output JSON preview. No mutations.
+#   --apply  Run the full deploy autonomously. Requires --plan to have been shown to the user first.
+#
+# Stdout: progress to stderr; JSON preview on --plan; DEPLOY_RESULT line on --apply.
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="${SKILL_DIR}/lib"
+SCRIPTS_DIR="${SKILL_DIR}/scripts"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: deploy <app> <server> [--plan|--apply]
+
+  <app>     Key in deployments.json
+  <server>  Key in servers.json
+  --plan    (default) Validate + show dry-run preview as JSON. Safe: no mutations.
+  --apply   Run the full deploy. Caller must confirm the --plan output first.
+
+Examples:
+  deploy myapp prod-vps --plan
+  deploy myapp prod-vps --apply
+EOF
+  exit 1
+}
+
+die()  { echo "deploy: error: $*" >&2; exit 1; }
+log()  { echo "==> $*" >&2; }
+info() { echo "    $*" >&2; }
+
+[[ $# -ge 2 ]] || usage
+APP="$1"; SERVER="$2"; shift 2
+MODE="plan"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --plan)  MODE="plan"  ;;
+    --apply) MODE="apply" ;;
+    *)       die "Unknown argument: $1" ;;
+  esac
+  shift
+done
+
+# --- Load config ---
+CFG_DEP="${PWD}/deployments.json"
+CFG_SRV="${PWD}/servers.json"
+[[ -f "$CFG_DEP" ]] || die "deployments.json not found in current directory"
+[[ -f "$CFG_SRV" ]] || die "servers.json not found in current directory"
+command -v jq >/dev/null 2>&1 || die "jq is required but not installed"
+
+# Validate app exists
+jq -e --arg a "$APP" 'has($a)' "$CFG_DEP" >/dev/null 2>&1 \
+  || die "App '${APP}' not found in deployments.json"
+
+# Load deployment fields — mapfile avoids IFS-whitespace collapsing of empty fields
+mapfile -t _FIELDS < <(
+  jq -r --arg a "$APP" '.[$a] |
+    [
+      (.type // "backend"),
+      (.repo // ""),
+      (.branch // "main"),
+      (.domain // ""),
+      (.port // ""),
+      (.start_cmd // "npm start"),
+      (.health_endpoint // "/health"),
+      (.node_version // ""),
+      (.build_cmd // ""),
+      (.install_cmd // "npm ci"),
+      (.log_dir // ("\/var\/log\/" + $a)),
+      (.source_path // "/"),
+      (.build_dir // "dist"),
+      (.disk_alert // "90"),
+      (.memory_limit // ""),
+      (.post_deploy // ""),
+      (.github_token // "")
+    ] | .[]' "$CFG_DEP"
+)
+TYPE="${_FIELDS[0]}"
+REPO="${_FIELDS[1]}"
+BRANCH="${_FIELDS[2]}"
+DOMAIN="${_FIELDS[3]}"
+PORT="${_FIELDS[4]}"
+START_CMD="${_FIELDS[5]}"
+HEALTH_EP="${_FIELDS[6]}"
+NODE_VER="${_FIELDS[7]}"
+BUILD_CMD="${_FIELDS[8]}"
+INSTALL_CMD="${_FIELDS[9]}"
+LOG_DIR="${_FIELDS[10]}"
+SOURCE_PATH="${_FIELDS[11]}"
+BUILD_DIR="${_FIELDS[12]}"
+DISK_ALERT="${_FIELDS[13]}"
+MEM_LIMIT="${_FIELDS[14]}"
+POST_DEPLOY="${_FIELDS[15]}"
+GITHUB_TOKEN="${_FIELDS[16]}"
+
+[[ -n "$REPO" ]]   || die "App '${APP}' is missing 'repo' field in deployments.json"
+[[ -n "$DOMAIN" ]] || die "App '${APP}' is missing 'domain' field in deployments.json"
+
+if [[ "$TYPE" == "backend" ]]; then
+  [[ -n "$PORT" ]] || die "Backend app '${APP}' is missing 'port' field"
+fi
+
+# Derive the public scheme + optional site port from the domain field.
+#   bare IPv4 (optionally with :port)  -> http  (no public TLS for IPs; testing)
+#   real domain name                   -> https (Caddy auto-HTTPS)
+SITE_HOSTPORT="${DOMAIN%%/*}"          # strip any /path
+SITE_HOST="${SITE_HOSTPORT%%:*}"       # host without :port
+SITE_PORT="${SITE_HOSTPORT##*:}"       # :port, or the whole host if none
+if [[ "$SITE_HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  URL_SCHEME="http"
+else
+  URL_SCHEME="https"
+fi
+
+# Path-safety guards: prevent a config typo from letting chown -R / rm -rf escape app dirs
+[[ "$APP" =~ ^[A-Za-z0-9._-]+$ ]] \
+  || die "Unsafe app name '${APP}' — must match [A-Za-z0-9._-]+"
+case "$LOG_DIR" in
+  /var/log/?*) ;;
+  *) die "log_dir must be under /var/log: '${LOG_DIR}'" ;;
+esac
+
+# Load server fields
+read -r HOST PORT_SSH VPS_USER AUTH KEY_PW < <(
+  jq -r --arg s "$SERVER" '
+    if has($s) then
+      .[$s] |
+      [ .host,
+        ((.port // 22) | tostring),
+        .user,
+        (.auth // "key"),
+        (.key_path // .password // "")
+      ] | @tsv
+    else error("Server not found: " + $s)
+    end
+  ' "$CFG_SRV"
+) || die "Server '${SERVER}' not found in servers.json"
+
+CONN=("$HOST" "$PORT_SSH" "$VPS_USER" "$AUTH" "$KEY_PW")
+
+# For password auth, the remote VPS scripts (deploy.sh/health-check.sh) need the sudo password
+# to run their internal `sudo` calls. We pass it as an env var prefix on the remote command.
+# Key auth boxes pass nothing (run_sudo falls back to plain sudo).
+SUDO_ENV=""
+if [[ "$AUTH" == "password" ]]; then
+  SUDO_ENV="INITPILOT_SUDO_PW='${KEY_PW}' "
+fi
+
+# --- SSH helpers ---
+ssh_open()        { "${LIB}/ssh.sh" open        "${CONN[@]}"; }
+ssh_close()       { "${LIB}/ssh.sh" close       "${CONN[@]}"; }
+ssh_exec()        { "${LIB}/ssh.sh" exec        "${CONN[@]}" "$@"; }
+ssh_sudo_exec()   { "${LIB}/ssh.sh" sudo-exec   "${CONN[@]}" "$@"; }
+ssh_upload()      { "${LIB}/ssh.sh" upload      "${CONN[@]}" "$@"; }
+ssh_pipe()        { "${LIB}/ssh.sh" pipe        "${CONN[@]}" "$@"; }
+ssh_bash_script() { "${LIB}/ssh.sh" bash-script "${CONN[@]}"; }
+
+# --- Open one SSH master connection; close on exit ---
+ssh_open
+trap 'ssh_close 2>/dev/null || true' EXIT
+
+log "Connected to ${VPS_USER}@${HOST}:${PORT_SSH}"
+
+# ==============================================================
+#  --plan: gather remote state, emit JSON preview, exit 0
+# ==============================================================
+if [[ "$MODE" == "plan" ]]; then
+  log "Gathering remote state..."
+
+  CADDY_OK=$(ssh_exec "command -v caddy >/dev/null 2>&1 && echo yes || echo no")
+  GIT_EXISTS=$(ssh_exec "test -d /var/www/${APP}/.git && echo yes || echo no")
+  CURRENT_COMMIT=$(ssh_exec "git -C /var/www/${APP} rev-parse --short HEAD 2>/dev/null || echo '(not cloned)'")
+  SVC_STATE=""
+  if [[ "$TYPE" == "backend" ]]; then
+    SVC_STATE=$(ssh_exec "systemctl is-active ${APP} 2>/dev/null || echo inactive")
+  fi
+  STATE_FILE=$(ssh_exec "cat /opt/initpilot/.state/${APP}.json 2>/dev/null || echo '(none)'")
+
+  # Generate preview of what will be uploaded (show without writing)
+  CADDY_BLOCK=$("${LIB}/gen.sh" caddy-block "$CFG_DEP" "$APP")
+  SYSTEMD_UNIT=""
+  if [[ "$TYPE" == "backend" ]]; then
+    SYSTEMD_UNIT=$("${LIB}/gen.sh" systemd-unit "$CFG_DEP" "$APP" "$VPS_USER")
+  fi
+
+  jq -n \
+    --arg app "$APP" \
+    --arg server "$SERVER" \
+    --arg server_host "$HOST" \
+    --arg type "$TYPE" \
+    --arg repo "$REPO" \
+    --arg branch "$BRANCH" \
+    --arg domain "$DOMAIN" \
+    --arg port "$PORT" \
+    --arg caddy_installed "$CADDY_OK" \
+    --arg git_exists "$GIT_EXISTS" \
+    --arg current_commit "$CURRENT_COMMIT" \
+    --arg svc_state "$SVC_STATE" \
+    --arg state_file "$STATE_FILE" \
+    --arg caddy_block "$CADDY_BLOCK" \
+    --arg systemd_unit "$SYSTEMD_UNIT" \
+    '{
+      plan: {
+        app: $app,
+        server: $server,
+        server_host: $server_host,
+        type: $type,
+        repo: $repo,
+        branch: $branch,
+        domain: $domain,
+        port: $port,
+        remote_state: {
+          caddy_installed: $caddy_installed,
+          git_exists: $git_exists,
+          current_commit: $current_commit,
+          service_state: $svc_state,
+          last_state_file: $state_file
+        },
+        will_generate: {
+          caddy_block: $caddy_block,
+          systemd_unit: $systemd_unit
+        }
+      }
+    }'
+
+  echo "" >&2
+  echo "==> --plan complete. Review the JSON above, then run with --apply to proceed." >&2
+  exit 0
+fi
+
+# ==============================================================
+#  --apply: run the full deploy
+# ==============================================================
+# Concurrency lock: only one mutating op at a time (shared Caddyfile/systemd state).
+source "${LIB}/lock.sh"
+initpilot_acquire_lock
+
+log "Starting deploy: ${APP} -> ${SERVER} (${HOST})"
+
+# Check Caddy is installed
+CADDY_OK=$(ssh_exec "command -v caddy >/dev/null 2>&1 && echo yes || echo no")
+[[ "$CADDY_OK" == "yes" ]] \
+  || die "Caddy is not installed on ${HOST}. Run 'bin/setup ${SERVER}' first."
+
+# Sudo preflight — fail fast if sudo is broken, before any partial mutations
+if ! PROBE=$(ssh_sudo_exec "true" 2>&1); then
+  echo "$PROBE" >&2
+  die "sudo is not functional on ${HOST} (see error above). Repair the server and retry."
+fi
+
+# 1. Create VPS directory structure
+log "Creating directory structure..."
+ssh_sudo_exec "mkdir -p /opt/initpilot/apps/${APP} /opt/initpilot/scripts /opt/initpilot/.state /var/www/${APP} ${LOG_DIR}"
+
+# Detect the web-server account (used for LOG_DIR group ownership). Caddy itself
+# logs to journald (no per-app access-log file is configured), so nothing in
+# LOG_DIR is written by Caddy anymore.
+WEB_ID=$(ssh_exec "id -un caddy >/dev/null 2>&1 && echo caddy || (id -un www-data >/dev/null 2>&1 && echo www-data || echo '')")
+# Ownership of LOG_DIR:
+#  - backend: the service runs as ${VPS_USER} and writes its OWN app logs here
+#    (e.g. winston log files). Owner = service user (so the app can create/write
+#    its log files), group = web user with setgid + group-write. systemd's
+#    StandardOutput/Error append:* are opened as root and don't depend on this.
+#  - static/frontend: nothing writes here now; harmless to keep the dir.
+if [[ "$TYPE" == "backend" ]]; then
+  ssh_sudo_exec "chown -R ${VPS_USER}:${WEB_ID:-${VPS_USER}} ${LOG_DIR}"
+  ssh_sudo_exec "chmod -R 2775 ${LOG_DIR}"
+else
+  ssh_sudo_exec "chown -R ${WEB_ID:-${VPS_USER}}:${WEB_ID:-${VPS_USER}} ${LOG_DIR} 2>/dev/null || true"
+fi
+ssh_sudo_exec "restorecon -Rv ${LOG_DIR} 2>/dev/null || true"
+ssh_sudo_exec "chmod 755 /var/www/${APP}"
+# Hand the web root to the login user BEFORE cloning — the clone runs as that user,
+# and the dir was just created root-owned by sudo mkdir.
+ssh_sudo_exec "chown -R ${VPS_USER}:${VPS_USER} /var/www/${APP}"
+
+# 2. Upload scripts
+log "Uploading VPS scripts..."
+ssh_upload "${SCRIPTS_DIR}/deploy.sh"       "/opt/initpilot/scripts/deploy.sh"
+ssh_upload "${SCRIPTS_DIR}/health-check.sh" "/opt/initpilot/scripts/health-check.sh"
+ssh_sudo_exec "chmod 755 /opt/initpilot/scripts/deploy.sh /opt/initpilot/scripts/health-check.sh"
+
+# 3. Upload generated config files (pipe through SSH — no local tmp files)
+log "Uploading deploy.conf..."
+"${LIB}/gen.sh" deploy-conf "$CFG_DEP" "$APP" \
+  | ssh_pipe "/opt/initpilot/apps/${APP}/deploy.conf"
+ssh_exec "chmod 600 /opt/initpilot/apps/${APP}/deploy.conf"
+
+log "Uploading app.env..."
+"${LIB}/gen.sh" app-env "$CFG_DEP" "$APP" \
+  | ssh_pipe "/opt/initpilot/apps/${APP}/app.env"
+ssh_sudo_exec "chmod 600 /opt/initpilot/apps/${APP}/app.env"
+
+# Restore SELinux labels on the uploaded config dir. ssh_pipe stages files in
+# /tmp then `sudo mv`s them, and `mv` preserves the source label (user_tmp_t),
+# so on enforcing SELinux hosts systemd is denied read of the EnvironmentFile
+# (app.env) and fails the service with "Failed to load environment files:
+# Permission denied". restorecon relabels them to the policy default (usr_t),
+# which systemd (init_t) can read. Best-effort: a no-op on non-SELinux hosts.
+ssh_sudo_exec "restorecon -R /opt/initpilot/apps/${APP} 2>/dev/null || true"
+
+# 4. Install systemd unit (backend only)
+if [[ "$TYPE" == "backend" ]]; then
+  log "Installing systemd unit..."
+  "${LIB}/gen.sh" systemd-unit "$CFG_DEP" "$APP" "$VPS_USER" \
+    | "${LIB}/systemd.sh" install "$HOST" "$PORT_SSH" "$VPS_USER" "$AUTH" "$KEY_PW" "$APP" -
+fi
+
+# 5. Upsert Caddy block
+log "Upserting Caddy block..."
+"${LIB}/gen.sh" caddy-block "$CFG_DEP" "$APP" \
+  | "${LIB}/caddy.sh" upsert-block "$HOST" "$PORT_SSH" "$VPS_USER" "$AUTH" "$KEY_PW" "$APP" - "$DOMAIN"
+
+# 5b. Open the site's port in the firewall for IP:port testing addresses.
+#     provision.sh only opens 80/443; a custom port would otherwise be blocked
+#     by firewalld/ufw and the site would look unreachable from outside the VPS.
+if [[ "$URL_SCHEME" == "http" \
+   && "$SITE_PORT" != "$SITE_HOSTPORT" \
+   && "$SITE_PORT" =~ ^[0-9]+$ \
+   && "$SITE_PORT" != "80" && "$SITE_PORT" != "443" ]]; then
+  log "Opening firewall port ${SITE_PORT}/tcp (IP:port testing address)..."
+  ssh_sudo_exec "bash -c \"if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=${SITE_PORT}/tcp && firewall-cmd --reload; elif command -v ufw >/dev/null 2>&1; then ufw allow ${SITE_PORT}/tcp; fi\"" \
+    || info "Could not adjust firewall for port ${SITE_PORT} — open it manually if the site is unreachable."
+fi
+
+# 6. Clone or update repository
+log "Cloning/updating repository..."
+GIT_EXISTS=$(ssh_exec "test -d /var/www/${APP}/.git && echo yes || echo no")
+
+if [[ "$GIT_EXISTS" == "no" ]]; then
+  info "First deploy — cloning ${REPO}..."
+  # Use bash-script verb so the GIT_ASKPASS script is created and removed entirely
+  # on the remote within one SSH call; token never appears in a process argument.
+  if [[ -n "$GITHUB_TOKEN" ]]; then
+    ssh_bash_script <<REMOTE_CLONE
+#!/usr/bin/env bash
+set -euo pipefail
+ASKPASS="\$(mktemp)"
+chmod 700 "\$ASKPASS"
+# Write askpass script (token written to file, not shell arg)
+printf '#!/bin/bash\necho %s\n' '${GITHUB_TOKEN}' > "\$ASKPASS"
+GIT_ASKPASS="\$ASKPASS" git clone "https://github.com/${REPO}.git" "/var/www/${APP}"
+# Scrub token from remote URL immediately
+git -C "/var/www/${APP}" remote set-url origin "https://github.com/${REPO}.git"
+rm -f "\$ASKPASS"
+echo "Cloned: \$(git -C /var/www/${APP} rev-parse --short HEAD)"
+REMOTE_CLONE
+  else
+    ssh_exec "git clone https://github.com/${REPO}.git /var/www/${APP}"
+  fi
+  ssh_sudo_exec "chown -R ${VPS_USER}:${VPS_USER} /var/www/${APP}"
+else
+  info "Repo already exists — fetching latest ${BRANCH}..."
+  if [[ -n "$GITHUB_TOKEN" ]]; then
+    ssh_bash_script <<REMOTE_FETCH
+#!/usr/bin/env bash
+set -euo pipefail
+ASKPASS="\$(mktemp)"
+chmod 700 "\$ASKPASS"
+printf '#!/bin/bash\necho %s\n' '${GITHUB_TOKEN}' > "\$ASKPASS"
+GIT_ASKPASS="\$ASKPASS" git -C "/var/www/${APP}" fetch origin
+git -C "/var/www/${APP}" reset --hard "origin/${BRANCH}"
+rm -f "\$ASKPASS"
+echo "Updated: \$(git -C /var/www/${APP} rev-parse --short HEAD)"
+REMOTE_FETCH
+  else
+    ssh_exec "cd /var/www/${APP} && git fetch origin && git reset --hard origin/${BRANCH}"
+  fi
+fi
+
+# 7. Run deploy.sh on the VPS (SUDO_ENV supplies the sudo password for password auth)
+log "Running deploy.sh..."
+# Capture with set -e disabled: a non-zero exit from the remote deploy.sh must
+# NOT abort this script before we print its output. Otherwise the real remote
+# error is captured into DEPLOY_OUT and silently discarded.
+set +e
+DEPLOY_OUT=$(ssh_exec "${SUDO_ENV}/opt/initpilot/scripts/deploy.sh ${APP} --force" 2>&1)
+DEPLOY_RC=$?
+set -e
+echo "$DEPLOY_OUT"
+
+DEPLOY_RESULT=$(grep '^DEPLOY_RESULT' <<<"$DEPLOY_OUT" || true)
+[[ "$DEPLOY_RESULT" == "DEPLOY_RESULT success" ]] \
+  || die "deploy.sh failed (exit ${DEPLOY_RC}). See output above."
+
+# 7b. Relabel the web root for SELinux. Files cloned by the login user (static)
+# or copied by deploy.sh (frontend build output) land as var_t, which the caddy
+# httpd_t domain cannot read → Caddy serves 404 for every file. restorecon sets
+# the policy default for /var/www (httpd_sys_content_t). Done after deploy.sh so
+# frontend build output is covered too. Best-effort / no-op on non-SELinux hosts.
+# (Backend serves nothing from /var/www — harmless there.)
+ssh_sudo_exec "restorecon -R /var/www/${APP} 2>/dev/null || true"
+
+# 8. Start service (backend only, first deploy)
+if [[ "$TYPE" == "backend" ]]; then
+  SVC_STATE=$(ssh_exec "systemctl is-active ${APP} 2>/dev/null || echo inactive")
+  if [[ "$SVC_STATE" != "active" ]]; then
+    log "Starting service ${APP}..."
+    ssh_sudo_exec "systemctl start ${APP}"
+    sleep 2
+  fi
+fi
+
+# 9. Run health check
+log "Running health check..."
+# Same as step 7: don't let a non-zero health-check exit abort before we print.
+set +e
+HEALTH_OUT=$(ssh_exec "${SUDO_ENV}/opt/initpilot/scripts/health-check.sh ${APP}" 2>&1)
+HEALTH_RC=$?
+set -e
+echo "$HEALTH_OUT"
+[[ "$HEALTH_RC" -eq 0 ]] || info "health-check.sh exited ${HEALTH_RC} — see output above."
+
+# 10. Write deployment state (generate JSON locally, pipe to VPS)
+log "Writing deployment state..."
+COMMIT=$(ssh_exec "git -C /var/www/${APP} rev-parse HEAD 2>/dev/null || echo unknown")
+TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+jq -n \
+  --arg app "$APP" --arg server "$SERVER" \
+  --arg ts "$TIMESTAMP" --arg commit "$COMMIT" \
+  --arg domain "$DOMAIN" --arg type "$TYPE" \
+  '{"app":$app,"server":$server,"deployed_at":$ts,"commit":$commit,"domain":$domain,"type":$type}' \
+| ssh_pipe "/opt/initpilot/.state/${APP}.json"
+ssh_sudo_exec "chmod 644 /opt/initpilot/.state/${APP}.json"
+
+# 11. Parse health result
+RESULT_LINE=$(grep '^RESULT' <<<"$HEALTH_OUT" || true)
+FAIL_COUNT=$(echo "$RESULT_LINE" | grep -o 'fail=[0-9]*' | cut -d= -f2 || echo "?")
+
+echo ""
+echo "DEPLOY_RESULT success"
+echo ""
+echo "Deployed: ${APP} (${TYPE}) -> ${HOST}"
+echo "URL     : ${URL_SCHEME}://${DOMAIN}"
+echo "Commit  : ${COMMIT:0:8}"
+echo "Health  : ${RESULT_LINE}"
+if [[ "$FAIL_COUNT" != "0" && "$FAIL_COUNT" != "?" ]]; then
+  echo "" >&2
+  echo "WARNING: Health check reported ${FAIL_COUNT} failure(s). Review the output above." >&2
+fi
+echo ""
+if [[ "$URL_SCHEME" == "https" ]]; then
+  echo "DNS: Create an A record -> name=${SITE_HOST}, value=${HOST}"
+else
+  echo "Testing over plain HTTP on the private IP — no DNS/TLS. Production: set 'domain' to a real hostname."
+fi
